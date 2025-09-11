@@ -1,5 +1,5 @@
 const { DataTypes, Op } = require("sequelize");
-const {sequelize} = require("../../database");
+const { sequelize } = require("../../database");
 const { startOfHour, endOfHour } = require("date-fns");
 
 // ---------- FUNÇÕES AUXILIARES ----------
@@ -13,6 +13,29 @@ const calculateTotal = (items) => {
 
 const hourToLetter = (hour) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[hour] || "Z";
 
+const generateOrderCode = async (date) => {
+  const now = date instanceof Date ? date : new Date();
+  const yyyymmdd = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const hourLetter = hourToLetter(now.getHours());
+
+  const start = startOfHour(now);
+  const end = endOfHour(now);
+
+  const lastSale = await Sale.findOne({
+    where: { date: { [Op.between]: [start, end] }, active: true },
+    order: [["createdAt", "DESC"]],
+  });
+
+  let nextNumber = 1;
+  if (lastSale?.order_code) {
+    const parts = lastSale.order_code.split("-");
+    const lastNumber = parseInt(parts[1], 10);
+    if (!isNaN(lastNumber)) nextNumber = lastNumber + 1;
+  }
+
+  return `${yyyymmdd}${hourLetter}-${String(nextNumber).padStart(4, "0")}`;
+};
+
 // ---------- MODELO SALE ----------
 const Sale = sequelize.define(
   "Sale",
@@ -21,9 +44,13 @@ const Sale = sequelize.define(
 
     order_code: {
       type: DataTypes.STRING,
-      allowNull: false,
       unique: true,
-      validate: { notEmpty: { msg: "Código do pedido não pode estar vazio" } },
+      // ⚠️ allowNull removido para permitir preenchimento via hook
+      validate: {
+        notEmpty: {
+          msg: "Código do pedido não pode estar vazio",
+        },
+      },
     },
 
     customer: {
@@ -36,10 +63,11 @@ const Sale = sequelize.define(
           msg: "Nome do cliente deve ter entre 2 e 100 caracteres",
         },
         isAlphaWithSpaces: (value) => {
-          if (!/^[A-Za-zÀ-ÿ\s]+$/.test(value))
+          if (!/^[A-Za-zÀ-ÿ\s]+$/.test(value)) {
             throw new Error(
               "Nome do cliente deve conter apenas letras e espaços"
             );
+          }
         },
       },
     },
@@ -49,23 +77,28 @@ const Sale = sequelize.define(
       allowNull: false,
       validate: {
         isArrayOfObjects: (value) => {
-          if (!Array.isArray(value))
+          if (!Array.isArray(value)) {
             throw new Error("order_items precisa ser um array");
-          if (value.length === 0)
+          }
+          if (value.length === 0) {
             throw new Error("Deve haver pelo menos um item no pedido");
+          }
           value.forEach((obj, i) => {
-            if (typeof obj.item !== "string" || !obj.item.trim())
+            if (typeof obj.item !== "string" || !obj.item.trim()) {
               throw new Error(
                 `Item ${i + 1}: nome do produto não pode estar vazio`
               );
+            }
             if (
               typeof obj.qtd !== "number" ||
               obj.qtd <= 0 ||
               !Number.isInteger(obj.qtd)
-            )
+            ) {
               throw new Error(`Item ${i + 1}: quantidade inválida`);
-            if (typeof obj.price !== "number" || obj.price <= 0)
+            }
+            if (typeof obj.price !== "number" || obj.price <= 0) {
               throw new Error(`Item ${i + 1}: preço inválido`);
+            }
           });
         },
       },
@@ -84,7 +117,10 @@ const Sale = sequelize.define(
       },
     },
 
-    paid: { type: DataTypes.BOOLEAN, defaultValue: false },
+    paid: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: false,
+    },
 
     payment_method: {
       type: DataTypes.ENUM(
@@ -103,58 +139,46 @@ const Sale = sequelize.define(
       validate: { isDate: true },
     },
 
-    active: { type: DataTypes.BOOLEAN, defaultValue: true },
+    active: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: true,
+    },
 
     userId: {
       type: DataTypes.INTEGER,
       allowNull: false,
       references: { model: "users", key: "id" },
-      validate: { notNull: { msg: "Usuário é obrigatório" } },
+      validate: {
+        notNull: { msg: "Usuário é obrigatório" },
+      },
     },
   },
   {
     tableName: "sales",
     timestamps: true,
+
     hooks: {
-
-      beforeCreate: async (sale) => {
-        if (!sale.order_code) {
-          const now = sale.date instanceof Date ? sale.date : new Date();
-          const yyyymmdd = now.toISOString().slice(0, 10).replace(/-/g, "");
-          const hourLetter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[now.getHours()] || "Z";
-
-          const start = startOfHour(now);
-          const end = endOfHour(now);
-
-          const lastSale = await Sale.findOne({
-            where: { date: { [Op.between]: [start, end] }, active: true },
-            order: [["createdAt", "DESC"]],
-          });
-
-          let nextNumber = 1;
-          if (lastSale?.order_code) {
-            const parts = lastSale.order_code.split("-");
-            const lastNumber = parseInt(parts[1], 10);
-            if (!isNaN(lastNumber)) nextNumber = lastNumber + 1;
-          }
-
-          sale.order_code = `${yyyymmdd}${hourLetter}-${String(
-            nextNumber
-          ).padStart(4, "0")}`;
-        }
-      },
-      
+      // Hook síncrono para preparar dados antes da validação
       beforeValidate: (sale) => {
         if (!sale.date) sale.date = new Date();
-        if (Array.isArray(sale.order_items))
+
+        if (Array.isArray(sale.order_items)) {
           sale.total_payable = parseFloat(
             calculateTotal(sale.order_items).toFixed(2)
           );
-        if (typeof sale.paid === "string")
+        }
+
+        if (typeof sale.paid === "string") {
           sale.paid = sale.paid === "true" || sale.paid === "efetuado";
+        }
       },
 
-      
+      // Hook assíncrono para gerar código do pedido
+      beforeCreate: async (sale) => {
+        if (!sale.order_code) {
+          sale.order_code = await generateOrderCode(sale.date);
+        }
+      },
     },
   }
 );
@@ -163,10 +187,12 @@ const Sale = sequelize.define(
 Sale.prototype.getPaymentStatus = function () {
   return this.paid ? "efetuado" : "pendente";
 };
+
 Sale.prototype.markAsPaid = function () {
   this.paid = true;
   return this.save();
 };
+
 Sale.prototype.markAsPending = function () {
   this.paid = false;
   return this.save();
